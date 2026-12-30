@@ -1,0 +1,161 @@
+name: Windows build
+
+# A playable Windows build of this fork and nothing else. release.yml makes every
+# platform at once, and its Windows job is skipped when any one engine leg fails
+# (GitHub had no macOS runner free on the first run). Here nothing but Windows is
+# needed. The steps are release.yml's `windows` job; when that changes, copy it here.
+#
+# The build is the run's "RetroXR-windows-…" artifact: download, unzip, run RetroXR.exe.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**']
+
+env:
+  GODOT_VERSION: 4.8-stable
+  GODOT_TEMPLATE_DIR: 4.8.stable
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Its own job so the engine is cached even when the export after it fails. The key and
+  # paths are release.yml's, so whichever workflow builds the engine first serves both.
+  engine:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with: { sparse-checkout: Tools/engine/ENGINE_COMMIT, sparse-checkout-cone-mode: false }
+
+      - id: pin
+        shell: bash
+        run: echo "commit=$(tr -d '[:space:]' < Tools/engine/ENGINE_COMMIT)" >> "$GITHUB_OUTPUT"
+
+      - id: cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            engine-bin
+            engine-symbols
+          key: engine-template-v3-windows-${{ steps.pin.outputs.commit }}
+
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v7
+        with: { repository: RetroXR/godot, ref: "${{ steps.pin.outputs.commit }}", path: godot }
+
+      - name: Build the release template
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        working-directory: godot
+        run: |
+          set -euo pipefail
+          pip install 'scons==4.10.*' zstandard
+          python misc/scripts/install_d3d12_sdk_windows.py
+          python misc/scripts/install_angle.py
+          python misc/scripts/install_accesskit.py
+          scons platform=windows target=template_release arch=x86_64 production=yes etcpak_export_templates=yes
+          mkdir -p ../engine-bin
+          cp bin/godot.windows.template_release.x86_64.exe ../engine-bin/windows_release_x86_64.exe
+
+      - name: It is the pinned engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          short=$(cut -c1-9 <<< "${{ steps.pin.outputs.commit }}")
+          grep -aq "$short" engine-bin/windows_release_x86_64.exe \
+            || { echo "::error::the engine does not name commit $short"; exit 1; }
+
+      - uses: actions/upload-artifact@v7
+        with: { name: engine-windows, path: engine-bin, retention-days: 1 }
+
+  windows:
+    needs: engine
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with: { submodules: recursive, lfs: true, fetch-depth: 0 }
+
+      - run: pip install 'scons==4.10.*'
+
+      - uses: actions/cache@v6
+        with:
+          path: .scons-cache
+          key: scons-v1-desktop-${{ runner.os }}-${{ env.GODOT_VERSION }}-${{ github.sha }}
+          restore-keys: |
+            scons-v1-desktop-${{ runner.os }}-${{ env.GODOT_VERSION }}-
+
+      - name: Build the GDExtensions (windows x86_64, debug + release)
+        env:
+          SCONS_CACHE: ${{ github.workspace }}/.scons-cache
+        run: python Tools/build.py windows --target both debug_symbols=no use_hot_reload=no
+
+      - name: Install Godot ${{ env.GODOT_VERSION }} and its export templates
+        shell: pwsh
+        run: |
+          $base = "https://github.com/godotengine/godot-builds/releases/download/$env:GODOT_VERSION"
+          $get = @{ MaximumRetryCount = 5; RetryIntervalSec = 15 }
+          Invoke-WebRequest "$base/Godot_v${env:GODOT_VERSION}_win64.exe.zip" -OutFile godot.zip @get
+          Invoke-WebRequest "$base/Godot_v${env:GODOT_VERSION}_export_templates.tpz" -OutFile templates.zip @get
+          Expand-Archive godot.zip -DestinationPath godot-bin
+          "GODOT=$PWD/godot-bin/Godot_v${env:GODOT_VERSION}_win64_console.exe" |
+            Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Expand-Archive templates.zip -DestinationPath tpz
+          $dest = "$env:APPDATA\Godot\export_templates\$env:GODOT_TEMPLATE_DIR"
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          Move-Item tpz/templates/* $dest
+          Remove-Item godot.zip, templates.zip -Force
+
+      - uses: actions/download-artifact@v8
+        with: { name: engine-windows, path: engine-bin }
+
+      - name: Our engine in place of the stock release template
+        shell: pwsh
+        run: |
+          $dest = "$env:APPDATA\Godot\export_templates\$env:GODOT_TEMPLATE_DIR"
+          Copy-Item engine-bin\windows_release_x86_64.exe "$dest\windows_release_x86_64.exe" -Force
+
+      - name: Import, and fail on any script or shader error
+        shell: bash
+        run: |
+          set -euo pipefail
+          pass() {
+            local label=$1; shift
+            "$GODOT" --headless --path RetroXR "$@" > "import-$label.log" 2>&1 || true
+            echo "$label: $(grep -acE 'SCRIPT ERROR|Parse Error|SHADER ERROR' "import-$label.log") script/shader errors"
+          }
+          pass import --import
+          pass editor1 --editor --quit
+          pass editor2 --editor --quit
+          grep -aE "SCRIPT ERROR|Parse Error|SHADER ERROR|Failed to load|Failed to instantiate" import-editor2.log \
+            | grep -avE "xrCreateInstance|\.NET Sdk|xr_staging_shim" > errors.log || true
+          if [ -s errors.log ]; then
+            cat errors.log
+            echo "::error::import reported errors"; exit 1
+          fi
+          echo "import clean"
+
+      - name: Export the Windows desktop build
+        id: export
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build_out
+          "$GODOT" --headless --path RetroXR --export-release "Windows Desktop" "$PWD/build_out/RetroXR.exe"
+          short=$(head -c9 Tools/engine/ENGINE_COMMIT)
+          grep -aq "$short" build_out/RetroXR.exe || { echo "::error::the export does not run our engine ($short)"; exit 1; }
+          ls -la build_out
+          echo "name=RetroXR-windows-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      # The whole folder: RetroXR.exe needs libvlc, its plugins and libpdfium beside it.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.export.outputs.name }}
+          path: build_out
+          retention-days: 30

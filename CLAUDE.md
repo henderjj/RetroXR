@@ -384,10 +384,11 @@ All three launch steps are required; undo them after (`guardian_pause 0`, `prox_
 
 ## CI
 
-Three workflows in `.github/workflows/`: **`tests.yml`** (the gate — builds the extensions
+Workflows in `.github/workflows/`: **`tests.yml`** (the gate — builds the extensions
 for windows debug, imports, fails on any script/shader error, runs `Tools/run_tests.py`),
 **`release.yml`** (`preflight` → `quest` + `windows` → `release`, on a tag or dispatch),
 **`sidequest.yml`**. A suite added to `Tests/` is picked up with no CI edit.
+This fork adds **`windows-build.yml`**: a playable Windows build and nothing else, on every pull request or by hand.
 
 ## Mods — `docs/dev/mods.md` (maintainer), `docs/modding.md` (authors)
 
