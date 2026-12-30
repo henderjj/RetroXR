@@ -1259,6 +1259,7 @@ func _test_disc_folder_single_file() -> void:
 ## The disc folder unpacks INTO a folder of its name, whether or not RomM's archive carries one.
 func _test_archive_plan_prefix() -> void:
 	var path := OS.get_cache_dir().path_join("romm_prefix_test.zip")
+	DirAccess.make_dir_recursive_absolute(path.get_base_dir())  # ~/.cache: not there in a scratch home
 	var packer := ZIPPacker.new()
 	if packer.open(path) != OK:
 		_ok(false, "prefix/could not write the test archive")
@@ -1982,6 +1983,7 @@ func _rm_rf(path: String) -> void:
 	var d := DirAccess.open(path)
 	if d == null:
 		return
+	d.include_hidden = true  # a dotfile is hidden on Linux and would keep its folder
 	d.list_dir_begin()
 	var n := d.get_next()
 	while n != "":

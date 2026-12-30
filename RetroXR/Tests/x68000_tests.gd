@@ -211,6 +211,8 @@ func _keys() -> void:
 		var up := chord.duplicate()
 		up.reverse()
 		want.append_array(up.map(func(c: int) -> Array: return [c, false]))
+		# A COMPOSE chord lets its first key go COMPOSE_TAIL after the rest, on a timer of its own.
+		await _wait_until(func() -> bool: return sent.size() >= want.size(), 1.0)
 		if sent != want:
 			wrong.append([code, sent.duplicate()])
 	_ok(by_code.size() == 113 and wrong.is_empty(), "keys/each of the 113 is its own key, or its chord, let go in turn", str(wrong))
